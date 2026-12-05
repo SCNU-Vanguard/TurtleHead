@@ -33,6 +33,85 @@ depends:
 #include "timebase.hpp"
 #include "transform.hpp"
 
+struct TurtleHeadParam
+{
+  LibXR::PID<float>::Param pid_yaw_angle = {1.0f, 12.0f, 0.0f, 0.004f, 0.0f, 10.0f, true};
+  LibXR::PID<float>::Param pid_yaw_omega = {1.0f, 0.71f, 4.5f, 0.0f, 0.333f, 2.2f, false};
+  LibXR::PID<float>::Param pid_pit_angle = {1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 10.0f, false};
+  LibXR::PID<float>::Param pid_pit_omega = {1.0f, 0.35f, 1.5f, 0.0f, 0.357f, 2.5f, false};
+  LibXR::PID<float>::Param pid_neck_angle = {1.0f, 13.5f, 0.0f, 0.0f, 0.0f, 10.0f, false};
+  LibXR::PID<float>::Param pid_neck_omega = {1.0f, 3.6f, 30.0f, 0.0f, 0.1f, 4.0f, false};
+
+  float neck_mit_kp = 0.0f;
+  float neck_mit_kd = 0.0f;
+
+  float small_yaw_zero = 0.0f;
+  float small_yaw_min_rel = -1.2f;  ///< 相对大 Yaw 机械限位下界 (rad)
+  float small_yaw_max_rel = 1.2f;   ///< 相对大 Yaw 机械限位上界 (rad)
+  float small_yaw_shrink_rel = 0.0f;
+  float small_yaw_center_tol = 0.08f;
+  float shrink_yaw_omega_tol = 0.15f;
+  uint32_t shrink_dwell_ms = 30U;
+
+  float pit_zero = 0.0f;
+  float pit_max_angle = 0.11f;
+  float pit_min_angle = -0.35f;
+  float level_pitch = -0.058f;
+
+  float neck_stretch_pos = 0.0f;
+  float neck_shrink_pos = 0.8f;
+  float neck_angle_upper = 0.20f;
+  float neck_angle_lower = -0.23f;
+  float neck_shrink_done_tol = 0.08f;
+  float neck_pit_tolerance = 0.04f;
+
+  float yaw_center_rate = 3.0f;
+  float neck_ramp_rate = 3.0f;
+  float manual_yaw_rate = 3.96f;
+  float manual_pit_rate = 1.32f;
+  float ai_yaw_rate = 8.0f;
+  float ai_pit_rate = 2.5f;
+  float ai_yaw_safe_gate = 1.5708f;
+  float ai_ff_omega_limit = 8.0f;
+  float ai_ff_accel_limit = 80.0f;
+
+  bool pit_imu_reverse = false;
+  bool yaw_imu_reverse = false;
+  bool big_yaw_imu_reverse = false;
+  uint32_t imu_timeout_ms = 50U;
+  uint32_t base_status_timeout_ms = 120U;
+  uint32_t interlock_timeout_ms = 5000U;
+
+  bool big_yaw_hold_only = false;  ///< 调试开关：强制伸头期间大 Yaw 保持 HOLD
+  float non_coaxial_kc = 0.0f;     ///< 非同轴前偏惯性耦合前馈系数
+  float non_coaxial_brel = 0.0f;   ///< 相对角速度阻尼补偿系数
+
+  float pit_lc = 0.66709f;
+  float pit_theta = 2.7891f;
+  GimbalMbc::Param mbc{};
+
+  float fric_target_rpm = 8000.0f;
+  float fric_rpm_tol = 1200.0f;
+  uint32_t fric_ready_ms = 2500U;
+
+  const char* gimbal_cmd_topic = "gimbal_cmd";
+  const char* launcher_cmd_topic = "launcher_cmd";
+  const char* gimbal_euler_topic = "gimbal_euler";
+  const char* gimbal_gyro_topic = "gimbal_gyro";
+  const char* big_yaw_euler_topic = "big_yaw_euler";
+  const char* big_yaw_gyro_topic = "big_yaw_gyro";
+  const char* yaw_angle_topic = "small_yaw_angle";
+  const char* pit_angle_topic = "pitchmotor_angle";
+  const char* neck_ext_topic = "neck_extended";
+  const char* ctrl_sync_topic = "sentry_ctrl_sync";
+  const char* base_status_topic = "turtle_base_status";
+  const char* bullet_count_topic = "launcher_bullet_count";
+  const char* robot_game_ref_topic = "robot_game_ref";
+
+  uint32_t task_stack_depth = 2048U;
+  LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+};
+
 /**
  * @brief 2027 新龟哨上板控制模块（1 kHz 主环 + 5 拍摩擦轮慢环）。
  *        Upper-board head gimbal, neck retract interlock, tri-fric head, and
@@ -59,84 +138,7 @@ class TurtleHead
     FEEDER_CONTINUOUS = 0x21U,
   };
 
-  struct Param
-  {
-    LibXR::PID<float>::Param pid_yaw_angle = {1.0f, 12.0f, 0.0f, 0.004f, 0.0f, 10.0f, true};
-    LibXR::PID<float>::Param pid_yaw_omega = {1.0f, 0.71f, 4.5f, 0.0f, 0.333f, 2.2f, false};
-    LibXR::PID<float>::Param pid_pit_angle = {1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 10.0f, false};
-    LibXR::PID<float>::Param pid_pit_omega = {1.0f, 0.35f, 1.5f, 0.0f, 0.357f, 2.5f, false};
-    LibXR::PID<float>::Param pid_neck_angle = {1.0f, 13.5f, 0.0f, 0.0f, 0.0f, 10.0f, false};
-    LibXR::PID<float>::Param pid_neck_omega = {1.0f, 3.6f, 30.0f, 0.0f, 0.1f, 4.0f, false};
-
-    float neck_mit_kp = 0.0f;
-    float neck_mit_kd = 0.0f;
-
-    float small_yaw_zero = 0.0f;
-    float small_yaw_min_rel = -1.2f;  ///< 相对大 Yaw 机械限位下界 (rad)
-    float small_yaw_max_rel = 1.2f;   ///< 相对大 Yaw 机械限位上界 (rad)
-    float small_yaw_shrink_rel = 0.0f;
-    float small_yaw_center_tol = 0.08f;
-    float shrink_yaw_omega_tol = 0.15f;
-    uint32_t shrink_dwell_ms = 30U;
-
-    float pit_zero = 0.0f;
-    float pit_max_angle = 0.11f;
-    float pit_min_angle = -0.35f;
-    float level_pitch = -0.058f;
-
-    float neck_stretch_pos = 0.0f;
-    float neck_shrink_pos = 0.8f;
-    float neck_angle_upper = 0.20f;
-    float neck_angle_lower = -0.23f;
-    float neck_shrink_done_tol = 0.08f;
-    float neck_pit_tolerance = 0.04f;
-
-    float yaw_center_rate = 3.0f;
-    float neck_ramp_rate = 3.0f;
-    float manual_yaw_rate = 3.96f;
-    float manual_pit_rate = 1.32f;
-    float ai_yaw_rate = 8.0f;
-    float ai_pit_rate = 2.5f;
-    float ai_yaw_safe_gate = 1.5708f;
-    float ai_ff_omega_limit = 8.0f;
-    float ai_ff_accel_limit = 80.0f;
-
-    bool pit_imu_reverse = false;
-    bool yaw_imu_reverse = false;
-    bool big_yaw_imu_reverse = false;
-    uint32_t imu_timeout_ms = 50U;
-    uint32_t base_status_timeout_ms = 120U;
-    uint32_t interlock_timeout_ms = 5000U;
-
-    bool big_yaw_hold_only = false;  ///< 调试开关：强制伸头期间大 Yaw 保持 HOLD
-    float non_coaxial_kc = 0.0f;     ///< 非同轴前偏惯性耦合前馈系数
-    float non_coaxial_brel = 0.0f;   ///< 相对角速度阻尼补偿系数
-
-    float pit_lc = 0.66709f;
-    float pit_theta = 2.7891f;
-    GimbalMbc::Param mbc{};
-
-    float fric_target_rpm = 8000.0f;
-    float fric_rpm_tol = 1200.0f;
-    uint32_t fric_ready_ms = 2500U;
-
-    const char* gimbal_cmd_topic = "gimbal_cmd";
-    const char* launcher_cmd_topic = "launcher_cmd";
-    const char* gimbal_euler_topic = "gimbal_euler";
-    const char* gimbal_gyro_topic = "gimbal_gyro";
-    const char* big_yaw_euler_topic = "big_yaw_euler";
-    const char* big_yaw_gyro_topic = "big_yaw_gyro";
-    const char* yaw_angle_topic = "small_yaw_angle";
-    const char* pit_angle_topic = "pitchmotor_angle";
-    const char* neck_ext_topic = "neck_extended";
-    const char* ctrl_sync_topic = "sentry_ctrl_sync";
-    const char* base_status_topic = "turtle_base_status";
-    const char* bullet_count_topic = "launcher_bullet_count";
-    const char* robot_game_ref_topic = "robot_game_ref";
-
-    uint32_t task_stack_depth = 2048U;
-    LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
-  };
+  using Param = TurtleHeadParam;
 
   TurtleHead(Motor& motor_small_yaw, Motor& motor_pit, Motor& motor_neck,
              G4FricMotor& fric, CMD& cmd, const Param& param = {})
@@ -337,20 +339,6 @@ class TurtleHead
       return false;
     }
 
-    const auto& rpm = fric_.GetActualRpm();
-    const bool rpm_in_band =
-        (std::fabs(std::fabs(static_cast<float>(rpm[0])) - param_.fric_target_rpm) <=
-         param_.fric_rpm_tol) &&
-        (std::fabs(std::fabs(static_cast<float>(rpm[1])) - param_.fric_target_rpm) <=
-         param_.fric_rpm_tol) &&
-        (std::fabs(std::fabs(static_cast<float>(rpm[2])) - param_.fric_target_rpm) <=
-         param_.fric_rpm_tol);
-    if (!rpm_in_band)
-    {
-      fric_spin_ms_ = 0U;
-      return false;
-    }
-
     if (fric_spin_ms_ < param_.fric_ready_ms)
     {
       fric_spin_ms_ += period_ms;
@@ -485,8 +473,8 @@ class TurtleHead
       const float big_yaw_gyro_z =
           param_.big_yaw_imu_reverse ? -big_gyro_.z() : big_gyro_.z();
 
-      const float small_yaw_rel = WrapPi(fb_yaw.abs_angle - param_.small_yaw_zero);
-      const float pit_rel = WrapPi(fb_pit.position - param_.pit_zero);
+      float small_yaw_rel = WrapPi(fb_yaw.abs_angle - param_.small_yaw_zero);
+      float pit_rel = WrapPi(fb_pit.position - param_.pit_zero);
       topic_yaw_angle_.Publish(small_yaw_rel, now_us);
       topic_pit_angle_.Publish(pit_rel, now_us);
 
