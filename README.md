@@ -16,9 +16,9 @@
 
 ### Pitch、小 Yaw 与颈部执行器控制
 
-头部 Pitch 轴采用标准 FLU 约定计算重力偏置前馈 `-pit_lc * sin(ins_pit + pit_theta)`。当 `mbc.enable_pit` 为真时由 `GimbalMbc` 结合刚体动力学与扩张状态观测器（ESO）输出力矩，否则由 `pid_pit_angle_` 与 `pid_pit_omega_` 串级 PID 加目标角加速度前馈与重力前馈共同驱动 DM4310（经 `DriveDMMotorCmd` 包含 90 ℃ 过温停机与清错状态机）。
+头部 Pitch 轴采用标准 FLU 约定计算重力偏置前馈 `-pit_lc * sin(ins_pit + pit_theta)`。当 `neck_pit_yield_pos` 表明颈部尚未越过让位门限时，`pit_yield` 生效并暂停 Pitch 位置环与 `GimbalMbc` 更新（伸出经过气弹簧死点 `neck_deadpoint_pos` 时可叠加 `pit_stretch_assist_torque`，缩回未到位前可按 `pit_shrink_target_pos` 叠加 `pit_shrink_assist_torque`），防止折叠状态下 `GimbalMbc` ESO 饱和将机构压死在限位上。颈部伸出到位后，若 `mbc.enable_pit` 为真则由 `GimbalMbc` 输出力矩，否则由串级 PID 加前馈驱动 DM4310（经 `DriveDMMotorCmd` 包含 90 ℃ 过温停机与清错状态机）。
 
-小 Yaw GM6020 在常规姿态下运行惯性系稳像控制（串级 PID 或 `mbc.enable_yaw` 启用 `GimbalMbc`），并在 `big_ins_valid` 且 `non_coaxial_kc` 或 `non_coaxial_brel` 非零时叠加非同轴耦合及相对阻尼前馈。当 `SHRINK` 缩回至 `neck_shrink_pos` 的 `neck_shrink_done_tol` 容差内并置位 `shrink_complete` 后，小 Yaw 切换至 `shrink_lock` 相对编码器 PD 泊车控制，将其锁止在 `small_yaw_shrink_rel`。颈部 J4310 在 `neck_mit_kp > 0` 时使用 `MODE_MIT`，否则使用串级 PID `MODE_TORQUE`。
+小 Yaw GM6020 在常规姿态下运行惯性系稳像控制（串级 PID 或 `mbc.enable_yaw` 启用 `GimbalMbc`），并在 `big_ins_valid` 且 `non_coaxial_kc` 或 `non_coaxial_brel` 非零时叠加非同轴耦合及相对阻尼前馈。当处于 `pit_yield` 让位区间或 `SHRINK` 已开始缩回至 `shrink_complete` 时，小 Yaw 切换至 `shrink_lock` 相对编码器 PD 泊车控制，将其锁止在 `small_yaw_shrink_rel`，避免大角度俯仰折叠下的航向万向锁振荡。颈部 J4310 在 `neck_mit_kp > 0` 时使用 `MODE_MIT`（死点区间叠加 `neck_stretch_assist_torque`），否则使用串级 PID `MODE_TORQUE`；启用 `neck_idle_relax` 时，颈部在目标误差 `neck_idle_pos_tol` 内稳定保持 `neck_idle_dwell_ms` 后自动失能，依托气弹簧双稳态保位。
 
 ### 发射机构与跨板同步
 
@@ -34,9 +34,9 @@ Both `STRETCH` and `SHRINK` command `BigYawMode::LOCK_ZERO` on `TurtleBase` and 
 
 ### Pitch, Small-Yaw, and Neck Control
 
-Pitch compensation computes the FLU gravity bias `-pit_lc * sin(ins_pit + pit_theta)`. When `mbc.enable_pit` is enabled, `GimbalMbc` combines rigid-body dynamics and an ESO disturbance observer; otherwise, `pid_pit_angle_` and `pid_pit_omega_` run with acceleration and gravity feedforward. The DM4310 pitch motor is driven in `MODE_TORQUE` through `DriveDMMotorCmd`, which supervises enable, fault clearing, and 90 deg C over-temperature shutdown.
+Pitch compensation computes the FLU gravity bias `-pit_lc * sin(ins_pit + pit_theta)`. While the neck position has not cleared `neck_pit_yield_pos`, `pit_yield` resets the pitch PIDs and `GimbalMbc` observer (applying optional `pit_stretch_assist_torque` inside the `neck_deadpoint_pos` window during extension or `pit_shrink_assist_torque` until reaching `pit_shrink_target_pos` during retraction) so folded stops cannot saturate the ESO against the gas spring. Once cleared, `GimbalMbc` drives the DM4310 when `mbc.enable_pit` is true; otherwise cascade PIDs plus acceleration and gravity feedforward run through `DriveDMMotorCmd` with enable supervision, fault clearing, and 90 deg C over-temperature shutdown.
 
-In normal operation, the GM6020 small-yaw motor runs world-frame stabilization (cascade PID or `GimbalMbc` when `mbc.enable_yaw` is true) plus optional non-coaxial big-yaw acceleration and relative-rate damping feedforward (`non_coaxial_kc`, `non_coaxial_brel`). Once `SHRINK` retracts within `neck_shrink_done_tol` of `neck_shrink_pos`, small yaw transitions to `shrink_lock` relative-angle PD parking around `small_yaw_shrink_rel`. The J4310 neck uses `MODE_MIT` when `neck_mit_kp > 0`, or cascade PID `MODE_TORQUE` otherwise.
+In normal operation, the GM6020 small-yaw motor runs world-frame stabilization (cascade PID or `GimbalMbc` when `mbc.enable_yaw` is true) plus optional non-coaxial big-yaw acceleration and relative-rate damping feedforward (`non_coaxial_kc`, `non_coaxial_brel`). While `pit_yield` is active or `SHRINK` has commanded retraction through `shrink_complete`, small yaw transitions to `shrink_lock` relative-angle PD parking around `small_yaw_shrink_rel`, avoiding Euler gimbal-lock oscillation at steep folded pitch angles. The J4310 neck uses `MODE_MIT` when `neck_mit_kp > 0` (with optional `neck_stretch_assist_torque` inside the deadpoint band), or cascade PID `MODE_TORQUE` otherwise; when `neck_idle_relax` is enabled, it relaxes automatically after dwelling within `neck_idle_pos_tol` for `neck_idle_dwell_ms` so the bistable gas spring holds position without motor heating.
 
 ### Launcher and Cross-Board Sync
 
@@ -75,6 +75,8 @@ In order, the constructor takes `motor_small_yaw` (GM6020), `motor_pit` (DM4310)
 - `small_yaw_center_tol`、`shrink_yaw_omega_tol`、`shrink_dwell_ms` (`float` / `float` / `uint32_t`, 默认 `0.08f` / `0.15f` / `30U`): 缩头归中角度容差、速度容差与稳态确认时长 (ms)
 - `pit_zero`、`pit_min_angle`、`pit_max_angle`、`level_pitch` (`float`, 默认 `0.0f` / `-0.35f` / `0.11f` / `-0.058f`): Pitch 编码器零偏、惯性系下俯/上仰限位及伸缩调平目标角 (rad)
 - `neck_stretch_pos`、`neck_shrink_pos`、`neck_angle_lower`、`neck_angle_upper`、`neck_shrink_done_tol`、`neck_pit_tolerance` (`float`): 颈部伸出/缩回位置目标、有效伸出判定窗与联锁容差 (rad)
+- `neck_pit_yield_pos`、`neck_deadpoint_pos`、`neck_stretch_assist_torque`、`pit_stretch_assist_torque`、`neck_stretch_assist_err` (`float`): 颈部 Pitch 让位门限、气弹簧死点助力区间、双轴协同前馈力矩及最小超前判定阈值
+- `neck_idle_relax`、`neck_idle_pos_tol`、`neck_idle_dwell_ms`、`pit_shrink_target_pos`、`pit_shrink_assist_torque` (`bool` / `float` / `uint32_t`): 颈部双稳态到位失能开关/容差/驻留时长 (ms) 及缩头折叠辅助目标与轻推力矩
 - `yaw_center_rate`、`neck_ramp_rate`、`manual_yaw_rate`、`manual_pit_rate`、`ai_yaw_rate`、`ai_pit_rate`、`ai_yaw_safe_gate`、`ai_ff_omega_limit`、`ai_ff_accel_limit` (`float`): 归中与颈部斜坡速率、手/自瞄灵敏度及自瞄门限与前馈限幅
 - `pit_imu_reverse`、`yaw_imu_reverse`、`big_yaw_imu_reverse` (`bool`, 默认 `false`): 头部与大 Yaw IMU 极性取反标志
 - `imu_timeout_ms`、`base_status_timeout_ms`、`interlock_timeout_ms`、`ref_timeout_ms` (`uint32_t`, 默认 `50U` / `120U` / `5000U` / `500U`): IMU、下板状态、联锁与裁判系统超时阈值 (ms)
@@ -85,7 +87,7 @@ In order, the constructor takes `motor_small_yaw` (GM6020), `motor_pit` (DM4310)
 - `jam_curr_norm_threshold`、`jam_torque_threshold`、`jam_confirm_ms`、`jam_process_ms`、`jam_motion_reset_rad`、`jam_back_angle_rad`、`jam_arrive_rad`、`heat_per_shot`、`heat_margin`、`allow_ref_offline_bench_test`: 卡弹检测与反转参数、虚拟热量参数及台架无裁判调试开关
 - `task_stack_depth`、`thread_priority` (`uint32_t` / `LibXR::Thread::Priority`, 默认 `2048U` / `HIGH`): 控制线程栈深度与优先级，以及各订阅/发布 Topic 名称字段
 
-`Param` (`TurtleHeadParam`) holds cascade PID parameters (`pid_yaw_*`, `pid_pit_*`, `pid_neck_*`, `pid_trig_*`), neck MIT gains (`neck_mit_kp`, `neck_mit_kd`), small-yaw and pitch offsets/limits (`small_yaw_*`, `pit_*`, `level_pitch`), neck interlock windows (`neck_*`, `yaw_center_rate`), manual/AI rates and feedforward clamps (`manual_*`, `ai_*`), IMU polarity and link timeouts (`*_imu_reverse`, `*_timeout_ms`), gravity and `GimbalMbc` parameters (`pit_lc`, `pit_theta`, `mbc`, `non_coaxial_*`, `big_yaw_hold_only`), G4 friction settings (`fric_*`), M2006 feeder/jam/heat settings (`trig_*`, `jam_*`, `heat_*`, `allow_ref_offline_bench_test`), topic names, and thread settings (`task_stack_depth`, `thread_priority`).
+`Param` (`TurtleHeadParam`) holds cascade PID parameters (`pid_yaw_*`, `pid_pit_*`, `pid_neck_*`, `pid_trig_*`), neck MIT gains (`neck_mit_kp`, `neck_mit_kd`), small-yaw and pitch offsets/limits (`small_yaw_*`, `pit_*`, `level_pitch`), neck interlock, deadpoint assist, and idle-relax settings (`neck_*`, `pit_stretch_assist_torque`, `pit_shrink_*`, `yaw_center_rate`), manual/AI rates and feedforward clamps (`manual_*`, `ai_*`), IMU polarity and link timeouts (`*_imu_reverse`, `*_timeout_ms`), gravity and `GimbalMbc` parameters (`pit_lc`, `pit_theta`, `mbc`, `non_coaxial_*`, `big_yaw_hold_only`), G4 friction settings (`fric_*`), M2006 feeder/jam/heat settings (`trig_*`, `jam_*`, `heat_*`, `allow_ref_offline_bench_test`), topic names, and thread settings (`task_stack_depth`, `thread_priority`).
 
 ### 事件路由 / EventBinder Mode IDs
 
@@ -141,17 +143,27 @@ modules:
       - motor_feeder: motor_feeder
       - cmd: cmd
       - param:
-          neck_mit_kp: 22.0f
-          neck_mit_kd: 1.6f
+          neck_mit_kp: 28.0f
+          neck_mit_kd: 1.8f
           small_yaw_zero: 3.6862f
           small_yaw_min_rel: -1.68f
           small_yaw_max_rel: 1.12f
           small_yaw_shrink_rel: -1.5639f
+          pit_max_angle: 0.48f
+          pit_min_angle: -0.48f
+          neck_pit_yield_pos: -0.6f
+          neck_deadpoint_pos: -0.35f
+          neck_stretch_assist_torque: -6.0f
+          pit_stretch_assist_torque: -0.8f
+          neck_idle_relax: true
+          pit_shrink_target_pos: 1.33f
+          pit_shrink_assist_torque: 0.35f
           pit_lc: 0.8748f
           pit_theta: 2.1289f
           mbc:
             enable_pit: true
             enable_yaw: false
+            coupling: false
           fric_target_rpm: 8000.0f
           fric_ready_ms: 2500U
           # ...
