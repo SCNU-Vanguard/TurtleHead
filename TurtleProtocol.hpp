@@ -109,7 +109,7 @@ static_assert(sizeof(TurtleBaseStatus) == 8U);
  */
 inline float WrapPi(float angle)
 {
-  return std::remainderf(angle, static_cast<float>(LibXR::TWO_PI));
+  return std::remainder(angle, static_cast<float>(LibXR::TWO_PI));
 }
 
 /**

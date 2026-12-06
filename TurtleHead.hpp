@@ -356,24 +356,34 @@ class TurtleHead
     switch (mode)
     {
       case Mode::CHASSIS_RELAX:
+        // 转发至下板 Chassis<Omni>：底盘失能 / Relay to lower board: chassis relax
         chassis_mode_ = 0U;
         return;
       case Mode::CHASSIS_INDEPENDENT:
+        // 转发至下板 Chassis<Omni>：底盘独立控制 / Relay: chassis independent
         chassis_mode_ = 1U;
         return;
       case Mode::CHASSIS_ROTOR:
+        // 转发至下板 Chassis<Omni>：小陀螺（缩头或未伸出时由 PublishCtrlSync 降级为
+        // FOLLOW） Relay: chassis rotor (downgraded to FOLLOW by PublishCtrlSync unless
+        // extended)
         chassis_mode_ = 2U;
         return;
       case Mode::CHASSIS_FOLLOW:
+        // 转发至下板 Chassis<Omni>：底盘跟随 / Relay: chassis follow
         chassis_mode_ = 3U;
         return;
       case Mode::FEEDER_RELAX:
+        // 停止摩擦轮启转并禁能拨弹 / Disable friction spin-up and feeder feeding
         feeder_mode_ = static_cast<uint8_t>(TurtleSentry::FeederMode::RELAX);
         return;
       case Mode::FEEDER_CONTINUOUS:
+        // 允许摩擦轮就绪后连发 / Permit continuous feeding once friction wheels are ready
         feeder_mode_ = static_cast<uint8_t>(TurtleSentry::FeederMode::CONTINUOUS);
         return;
       case Mode::RELAX:
+        // 急停锁存：在收到 ENABLE 前屏蔽 NORMAL/STRETCH/SHRINK 恢复
+        // Emergency kill latch: block active modes until ENABLE arrives
         kill_active_ = true;
         if (requested_mode_ != Mode::RELAX)
         {
@@ -382,6 +392,8 @@ class TurtleHead
         }
         return;
       case Mode::ENABLE:
+        // 解除急停锁存并恢复记录的目标姿态模式 / Unlatch kill and restore desired active
+        // mode
         kill_active_ = false;
         if (requested_mode_ != desired_active_mode_)
         {
@@ -392,6 +404,8 @@ class TurtleHead
       case Mode::NORMAL:
       case Mode::STRETCH:
       case Mode::SHRINK:
+        // 记录期望活动姿态；若未处于急停锁存则立即触发模式切换边沿
+        // Save desired posture mode; switch immediately unless kill-latched
         desired_active_mode_ = mode;
         if (!kill_active_ && (requested_mode_ != desired_active_mode_))
         {
@@ -568,15 +582,22 @@ class TurtleHead
    */
   bool ComputeFricReady(bool fric_enable_allowed, uint32_t period_ms)
   {
+    // 轮询三路 G4 电调 CAN 反馈（0x011~0x013），更新在线与运转状态
+    // Poll tri-channel G4 ESC CAN feedback (0x011..0x013)
     fric_.Update();
     if (!fric_enable_allowed || !fric_.IsOnline())
     {
+      // 门控未满足或任一有效通道离线：下发零转速停转帧并清零就绪计时
+      // Gate closed or any active channel offline: broadcast stop and reset dwell
       fric_.Stop();
       static_cast<void>(fric_.Send());
       fric_spin_ms_ = 0U;
       return false;
     }
 
+    // 下发三轮统一目标转速（0x010）并等待所有有效通道进入 STATUS_RUNNING
+    // Command unified target RPM (0x010) and wait until all active channels report
+    // running
     fric_.SetTargetRpm(param_.fric_target_rpm);
     static_cast<void>(fric_.Send());
     if (!fric_.IsRunning())
@@ -585,6 +606,8 @@ class TurtleHead
       return false;
     }
 
+    // 连续运转满 fric_ready_ms 后置位摩擦轮就绪标志
+    // Assert ready only after continuous running exceeds fric_ready_ms
     if (fric_spin_ms_ < param_.fric_ready_ms)
     {
       fric_spin_ms_ += period_ms;
@@ -609,19 +632,25 @@ class TurtleHead
       const float cur_wrap = fb_trig.abs_angle;
       if (!has_trig_unwrap_)
       {
+        // 首次收到 M2006 反馈时建立单圈展开基线 / Initialize unwrap baseline on first
+        // sample
         last_trig_wrap_ = cur_wrap;
         trig_total_rad_ = cur_wrap;
         has_trig_unwrap_ = true;
       }
       else
       {
-        trig_total_rad_ += std::remainderf(cur_wrap - last_trig_wrap_,
-                                           static_cast<float>(LibXR::TWO_PI));
+        // 利用 std::remainder 取 [-pi, pi] 最短增量实现多圈连续展开
+        // Accumulate shortest wrapped delta via std::remainder for multi-turn unwrapping
+        trig_total_rad_ +=
+            std::remainder(cur_wrap - last_trig_wrap_, static_cast<float>(LibXR::TWO_PI));
         last_trig_wrap_ = cur_wrap;
       }
     }
     else
     {
+      // 拨弹电机掉线时清零展开与计弹基线，避免重连跳变误计弹
+      // Reset unwrap and bullet baseline on motor loss to avoid false counts on reconnect
       has_trig_unwrap_ = false;
       has_bullet_baseline_ = false;
       partial_bullet_rad_ = 0.0f;
@@ -644,6 +673,8 @@ class TurtleHead
   bool UpdateVirtualHeatAndCheck(float dt, bool ref_fresh,
                                  const Referee::LauncherPack& ref_data)
   {
+    // 本地虚拟热量按裁判冷却速率衰减，并单调向上对齐裁判实测热量
+    // Decay virtual heat at referee cooling rate and clamp upward to reported heat
     const float cool_rate = ref_fresh
                                 ? static_cast<float>(ref_data.rs.shooter_cooling_value +
                                                      ref_data.rb.cooling_acc)
@@ -658,6 +689,9 @@ class TurtleHead
       }
     }
 
+    // 热量与发射电源门控（台架调试开关 allow_ref_offline_bench_test 可旁路裁判检查）
+    // Check launcher power output and heat margin (bypassed only when bench-test flag is
+    // set)
     const float heat_limit =
         ref_fresh ? static_cast<float>(ref_data.rs.shooter_heat_limit) : 0.0f;
     return param_.allow_ref_offline_bench_test ||
@@ -684,6 +718,8 @@ class TurtleHead
         std::fabs(fb_trig.omega) * 60.0f / static_cast<float>(LibXR::TWO_PI);
     if (rotor_rpm > param_.stop_release_rotor_rpm)
     {
+      // 转速仍高于释放阈值时施加限幅主动刹车电流 / Apply bounded active brake above
+      // release RPM
       const float brake_curr =
           std::clamp(pid_trig_speed_.Calculate(0.0f, fb_trig.omega, dt),
                      -param_.stop_brake_curr_norm, param_.stop_brake_curr_norm);
@@ -694,6 +730,7 @@ class TurtleHead
     }
     else
     {
+      // 拨盘接近静止后释放电流以防堵转发热 / Relax motor once below release RPM
       if (reset_speed_when_stopped)
       {
         pid_trig_speed_.Reset();
@@ -719,6 +756,9 @@ class TurtleHead
     }
     else if (trig_total_rad_ > furthest_rad_)
     {
+      // 仅在非卡弹反转阶段统计超出历史最远转角的正向行程，按单发转角 step_rad
+      // 计弹与加虚拟热量 Count forward travel past furthest_rad_ outside jam backoff to
+      // tally bullets and heat
       if ((jam_state_ != JamState::CONFIRM) && (jam_state_ != JamState::PROCESS))
       {
         partial_bullet_rad_ += (trig_total_rad_ - furthest_rad_);
@@ -746,6 +786,8 @@ class TurtleHead
    */
   void UpdateJamStateMachine(const Motor::Feedback& fb_trig)
   {
+    // 力矩反馈或归一化电流指令任一超限即视为高负载 / High load if torque or current
+    // command exceeds threshold
     const bool high_load =
         (std::fabs(fb_trig.torque) >= param_.jam_torque_threshold) ||
         (std::fabs(last_trig_curr_norm_) >= param_.jam_curr_norm_threshold);
@@ -768,11 +810,15 @@ class TurtleHead
         else if (std::fabs(trig_total_rad_ - jam_motion_ref_rad_) >=
                  param_.jam_motion_reset_rad)
         {
+          // 负载虽高但拨盘仍持续前进超过阈值，重置堵转计时 / Still turning: reset stall
+          // timer
           jam_motion_ref_rad_ = trig_total_rad_;
           jam_timer_ms_ = 0U;
         }
         else
         {
+          // 连续停滞满 jam_confirm_ms 确认卡弹并设定后退目标角
+          // Confirm jam after jam_confirm_ms stall and compute backoff target
           jam_timer_ms_ += 5U;
           if (jam_timer_ms_ >= param_.jam_confirm_ms)
           {
@@ -783,12 +829,15 @@ class TurtleHead
         }
         break;
       case JamState::CONFIRM:
+        // 进入反转前清零角度/速度环积分 / Reset angle and speed PIDs before reversal
         jam_timer_ms_ = 0U;
         pid_trig_angle_.Reset();
         pid_trig_speed_.Reset();
         jam_state_ = JamState::PROCESS;
         break;
       case JamState::PROCESS:
+        // 反转到位或超时退出恢复，回到正常供弹 / Exit recovery on target arrival or
+        // timeout
         jam_timer_ms_ += 5U;
         if ((std::fabs(jam_backoff_target_rad_ - trig_total_rad_) <
              param_.jam_arrive_rad) ||
@@ -828,10 +877,15 @@ class TurtleHead
   {
     UpdateFeederUnwrap(trig_ok, fb_trig);
     const bool heat_ok = UpdateVirtualHeatAndCheck(dt, ref_fresh, ref_data);
+    // 综合安全门控：上板使能、伸头就绪、摩擦轮就绪、供弹模式、M2006
+    // 在线、热量允许且无锁存故障 Combined safety gate: enable, neck extended, fric ready,
+    // feeder mode, M2006 online, heat, no fault
     const bool full_gates_ok = gates_ok && trig_ok && heat_ok && !fault_latch_;
 
     if (!full_gates_ok)
     {
+      // 门控断开时置位 waiting_release_，强制松开扳机后再恢复发射
+      // Gate closed: latch waiting_release_ so trigger must release before firing resumes
       waiting_release_ = true;
       jam_state_ = JamState::NORMAL;
       jam_timer_ms_ = 0U;
@@ -851,6 +905,7 @@ class TurtleHead
 
     if (waiting_release_)
     {
+      // 等待扳机释放沿，防止使能或热量恢复瞬间误击发 / Wait for trigger release edge
       if (!is_fire_req)
       {
         waiting_release_ = false;
@@ -866,6 +921,7 @@ class TurtleHead
 
     if (!is_fire_req)
     {
+      // 无发射请求时主动刹车停转 / Actively brake feeder when trigger is not asserted
       jam_state_ = JamState::NORMAL;
       jam_timer_ms_ = 0U;
       fire_rate_ramp_ = 0.0f;
@@ -879,6 +935,8 @@ class TurtleHead
     float out_curr_norm = 0.0f;
     if ((jam_state_ == JamState::CONFIRM) || (jam_state_ == JamState::PROCESS))
     {
+      // 卡弹恢复路径：外环位置跟踪退弹目标 + 内环速度闭环输出电流
+      // Jam recovery path: outer backoff angle PID -> inner speed PID -> current command
       const float omega_sp =
           pid_trig_angle_.Calculate(jam_backoff_target_rad_, trig_total_rad_, dt);
       out_curr_norm = pid_trig_speed_.Calculate(omega_sp, fb_trig.omega, dt);
@@ -886,6 +944,8 @@ class TurtleHead
     }
     else
     {
+      // 正常连发路径：按 fire_rate_ramp 斜坡加速至目标射频，换算为转子目标角速度闭环
+      // Normal feed path: ramp fire rate up to manual_shots_per_sec -> rotor speed PID
       const float max_delta = param_.fire_rate_ramp * dt;
       fire_rate_ramp_ += std::clamp(param_.manual_shots_per_sec - fire_rate_ramp_,
                                     -max_delta, max_delta);
@@ -1061,6 +1121,8 @@ class TurtleHead
                                           float ins_pit, float small_yaw_rel,
                                           LoopState& state)
   {
+    // NORMAL 作战态：指令颈部伸出至 neck_stretch_pos；大 Yaw 依调试开关选 HOLD 或 FOLLOW
+    // NORMAL combat mode: command neck extension; big yaw runs HOLD (debug) or FOLLOW
     state.yaw_center_ramp_init = false;
     state.neck_retract_commanded = false;
     neck_ramp_target_ = param_.neck_stretch_pos;
@@ -1068,10 +1130,13 @@ class TurtleHead
                                       ? TurtleSentry::BigYawMode::HOLD
                                       : TurtleSentry::BigYawMode::FOLLOW;
 
+    // 仅在自瞄模式、上位机在线且颈部已伸出就绪时允许自瞄接管
+    // Enable AI aiming only when CMD is AUTO, AI gimbal is online, and neck is extended
     const bool ai_active = (cmd_.GetCtrlMode() == CMD::Mode::CMD_AUTO_CTRL) &&
                            cmd_.GetAIGimbalStatus() && neck_ext_now;
     if (ai_active != state.was_ai)
     {
+      // 手动/自瞄切换沿锁定当前惯性角，避免目标突变 / Latch current attitude on mode edge
       target_yaw_ = ins_yaw;
       target_pit_ = ins_pit;
       state.was_ai = ai_active;
@@ -1081,9 +1146,14 @@ class TurtleHead
     {
       if (ai_active)
       {
+        // 自瞄安全门限校验：偏离当前惯性 Yaw 超过 ai_yaw_safe_gate 时保持当前姿态
+        // AI safety gate: hold current INS attitude if setpoint jump exceeds
+        // ai_yaw_safe_gate
         const float diff_to_ins = WrapPi(gimbal_cmd_.yaw - ins_yaw);
         if (std::fabs(diff_to_ins) < param_.ai_yaw_safe_gate)
         {
+          // 斜坡跟踪上位机绝对角目标并限幅角速度/角加速度前馈
+          // Slew-limit AI target angles and clamp velocity/acceleration feedforward
           const float dy = WrapPi(gimbal_cmd_.yaw - target_yaw_);
           target_yaw_ +=
               std::clamp(dy, -param_.ai_yaw_rate * dt, param_.ai_yaw_rate * dt);
@@ -1119,12 +1189,15 @@ class TurtleHead
       }
       else
       {
+        // 手动模式：将遥控归一化杆量积分到世界系惯性目标角
+        // Manual mode: integrate normalized stick rates into world-frame target angles
         target_yaw_ += gimbal_cmd_.yaw * param_.manual_yaw_rate * dt;
         target_pit_ += gimbal_cmd_.pit * param_.manual_pit_rate * dt;
       }
     }
 
-    // 小 Yaw 相对于大 Yaw 的机械软限位钳位
+    // 小 Yaw 相对于大 Yaw 的机械工作区软限位钳位 [small_yaw_min_rel, small_yaw_max_rel]
+    // Clamp world target_yaw_ so projected small_yaw_rel stays within [min_rel, max_rel]
     const float yaw_err_from_rel = WrapPi(target_yaw_ - ins_yaw);
     const float projected_rel = small_yaw_rel + yaw_err_from_rel;
     const float clamped_rel =
@@ -1155,6 +1228,10 @@ class TurtleHead
   TurtleSentry::BigYawMode StepStretchMode(float dt, float ins_yaw, float small_yaw_rel,
                                            float neck_pos, LoopState& state)
   {
+    // STRETCH 伸头过渡态：调平 Pitch、将小 Yaw 归中至 small_yaw_shrink_rel 并伸出颈部，
+    // 同时请求下板锁定大 Yaw 零位（LOCK_ZERO）防止伸展过程中干涉底盘
+    // STRETCH transition: level pitch, slew small yaw to shrink_rel, extend neck, and
+    // lock big yaw
     state.was_ai = false;
     state.neck_retract_commanded = false;
     target_pit_ =
@@ -1174,6 +1251,8 @@ class TurtleHead
         (LibXR::Timebase::GetMilliseconds() - interlock_start_ms_).ToMillisecond();
     if (elapsed_ms > param_.interlock_timeout_ms)
     {
+      // 联锁超时保护：冻结颈部斜坡在当前编码器位置 / Freeze neck ramp on interlock
+      // timeout
       neck_ramp_target_ = neck_pos;
       neck_ramp_val_ = neck_pos;
     }
@@ -1223,6 +1302,9 @@ class TurtleHead
 
     if (!state.shrink_complete)
     {
+      // 第一阶段：先等下板 LOCK_ZERO 零位锁稳并回显 hold_seq，再让小 Yaw 归中至缩头泊车角
+      // Phase 1: wait for lower-board LOCK_ZERO ack before slewing small yaw to
+      // shrink_rel
       const bool big_hold_acked =
           lock_valid_now && (base_status_.hold_ack_seq == state.hold_seq);
 
@@ -1241,6 +1323,9 @@ class TurtleHead
       }
       target_yaw_ = ins_yaw + WrapPi(state.yaw_center_ramp_val - small_yaw_rel);
 
+      // 第二阶段：确认大 Yaw 已锁、小 Yaw 在归中窗口且静止、Pitch 调平持续
+      // shrink_dwell_ms Phase 2: verify big-yaw lock, small-yaw centering, and leveled
+      // pitch for shrink_dwell_ms
       const bool pit_leveled =
           std::fabs(ins_pit - target_pit_) < param_.neck_pit_tolerance;
       const float yaw_shrink_err =
@@ -1258,6 +1343,8 @@ class TurtleHead
         state.shrink_dwell_acc_ms = 0U;
       }
 
+      // 第三阶段：联锁就绪后斜坡缩回颈部至 neck_shrink_pos；超时或失锁则冻结斜坡
+      // Phase 3: retract neck once interlock dwells; hold ramp on timeout or lock loss
       const uint32_t elapsed_ms =
           (LibXR::Timebase::GetMilliseconds() - interlock_start_ms_).ToMillisecond();
       if (elapsed_ms > param_.interlock_timeout_ms)
@@ -1279,6 +1366,8 @@ class TurtleHead
         }
       }
 
+      // 颈部缩回至 neck_shrink_done_tol 内且小 Yaw 仍在安全窗口，置位 shrink_complete
+      // Latch shrink_complete once neck reaches shrink_pos inside the yaw window
       if (yaw_in_shrink_window && state.neck_retract_commanded && neck_ok &&
           (std::fabs(fb_neck.position - param_.neck_shrink_pos) <=
            param_.neck_shrink_done_tol))
@@ -1288,7 +1377,9 @@ class TurtleHead
     }
     else
     {
-      // 缩头到位：大 Yaw 与底盘零位刚性锁死，小 Yaw 主动锁在缩头相对角
+      // 缩头到位：大 Yaw 与底盘零位刚性锁死，小 Yaw 在 StepActuators 中切换为相对角泊车
+      // Shrink complete: maintain retracted neck while StepActuators engages shrink_lock
+      // PD
       neck_ramp_target_ = param_.neck_shrink_pos;
     }
     return TurtleSentry::BigYawMode::LOCK_ZERO;
@@ -1332,6 +1423,8 @@ class TurtleHead
                      const Motor::Feedback& fb_yaw, const Motor::Feedback& fb_pit,
                      const Motor::Feedback& fb_neck, LoopState& state)
   {
+    // 1) 颈部 J4310 位置斜坡规划与跟随超前限幅（防受阻后积分/位置指令无限拉远）
+    // 1) Neck J4310 position ramp and max lead bound relative to measured position
     const float neck_delta = neck_ramp_target_ - neck_ramp_val_;
     const float neck_step = param_.neck_ramp_rate * dt;
     const float neck_step_applied = std::clamp(neck_delta, -neck_step, neck_step);
@@ -1341,6 +1434,9 @@ class TurtleHead
                                 fb_neck.position + NECK_MAX_LEAD_RAD);
     const float neck_vel_cmd = neck_step_applied / dt;
 
+    // 颈部堵转监测：大偏差、低转速、高力矩持续 2500 ms 时锁存并释放颈部电机
+    // Neck stall detector: latch protection after 2500 ms of high torque with minimal
+    // motion
     const bool neck_stalled_now =
         (std::fabs(neck_ramp_target_ - fb_neck.position) > 0.20f) &&
         (std::fabs(fb_neck.omega) < 0.08f) && (std::fabs(fb_neck.torque) > 5.0f);
@@ -1361,6 +1457,8 @@ class TurtleHead
       state.neck_stall_acc_ms = 0U;
     }
 
+    // 2) Pitch DM4310 回退串级 PID + 重力偏置前馈（FLU 系：-pit_lc * sin(ins_pit +
+    // pit_theta)） 2) Pitch DM4310 cascade PID fallback + gravity bias feedforward
     const float grav_pit = -param_.pit_lc * std::sin(ins_pit + param_.pit_theta);
     const float pit_omega_sp =
         std::clamp(pid_pit_angle_.Calculate(target_pit_, ins_pit, dt) + target_pit_dot_,
@@ -1373,6 +1471,9 @@ class TurtleHead
       pit_torque = std::clamp(pit_torque, -pit_lim, pit_lim);
     }
 
+    // 3) 小 Yaw GM6020：区分常规世界系稳像路径与 SHRINK 到位后的机械安全泊车路径
+    // (shrink_lock) 3) Small-yaw GM6020: world-frame stabilization vs SHRINK-complete
+    // relative parking (shrink_lock)
     float yaw_torque = 0.0f;
     const bool shrink_lock = (mode_now == Mode::SHRINK) && state.shrink_complete;
     if (shrink_lock != state.was_shrink_locked)
@@ -1383,6 +1484,9 @@ class TurtleHead
     }
     if (!shrink_lock)
     {
+      // 常规世界系路径：串级 PID + 目标角加速度前馈，可选由 GimbalMbc + ESO 覆盖
+      // World-frame path: cascade PID + accel FF, optionally overridden by GimbalMbc +
+      // ESO
       const float yaw_omega_sp =
           std::clamp(pid_yaw_angle_.Calculate(target_yaw_, ins_yaw, dt) + target_yaw_dot_,
                      -param_.pid_yaw_angle.out_limit, param_.pid_yaw_angle.out_limit);
@@ -1396,6 +1500,9 @@ class TurtleHead
 
       if (mbc_pit_ || mbc_yaw_)
       {
+        // GimbalMbc 刚体动力学 + ESO 扰动观测器补偿，并回传实际限幅力矩防观测量饱和
+        // GimbalMbc rigid-body + ESO disturbance compensation; report applied torques
+        // back
         const GimbalMbc::Reference ref{.pit_dot = target_pit_dot_,
                                        .pit_ddot = target_pit_ddot_,
                                        .yaw_dot = target_yaw_dot_,
@@ -1416,7 +1523,9 @@ class TurtleHead
         mbc_.Applied(pit_torque, yaw_torque);
       }
 
-      // 可选非同轴前偏甩鞭前馈（直接使用本地 2 kHz Atom 大 Yaw 角速度）
+      // 可选非同轴前偏甩鞭前馈（结合大 Yaw 惯性角速度/角加速度与相对速度阻尼）
+      // Optional non-coaxial inertial coupling & relative-damping feedforward from
+      // big-yaw IMU
       if (big_ins_valid &&
           ((param_.non_coaxial_kc != 0.0f) || (param_.non_coaxial_brel != 0.0f)))
       {
@@ -1429,6 +1538,9 @@ class TurtleHead
     }
     else
     {
+      // shrink_lock 泊车路径：用相对编码器误差 + 相对角速度 PD 将小 Yaw 稳固锁在缩头角位
+      // shrink_lock parking path: relative-angle PD locking small yaw at
+      // small_yaw_shrink_rel
       const float err_rel = WrapPi(param_.small_yaw_shrink_rel - small_yaw_rel);
       const float rel_omega =
           big_ins_valid ? (ins_yaw_gyro - big_yaw_gyro_z) : fb_yaw.omega;
@@ -1436,6 +1548,9 @@ class TurtleHead
       DriveGm6020Torque(yaw_torque);
     }
 
+    // 4) 下发 Pitch DM4310 力矩指令与颈部 J4310 指令（堵转释放 / MIT / 串级力矩三选一）
+    // 4) Dispatch Pitch DM4310 torque command and Neck J4310 (stall relax / MIT / cascade
+    // PID)
     {
       Motor::MotorCmd pit_cmd{};
       pit_cmd.mode = Motor::ControlMode::MODE_TORQUE;
@@ -1505,8 +1620,12 @@ class TurtleHead
                        TurtleSentry::BigYawMode big_yaw_mode_cmd, LoopState& state)
   {
     TurtleSentry::SentryCtrlSync sync_now{};
+    // 回显下板最新 auth_epoch 以完成重授权握手 / Echo lower-board auth_epoch
     sync_now.auth_ack = state.has_base ? base_status_.auth_epoch : 0U;
     uint8_t chassis_mode_out = allow_enable ? chassis_mode_req : 0U;
+    // 未伸头就绪或处于 SHRINK 时将小陀螺 (2) 降级为跟随
+    // (3)；若缩头到位后失去零位锁则强制底盘失能 (0) Downgrade ROTOR (2) to FOLLOW (3)
+    // unless extended; drop chassis to RELAX (0) if lock lost post-shrink
     if (allow_enable && (!neck_ext_now || (mode_now == Mode::SHRINK)))
     {
       if (chassis_mode_out == 2U)
@@ -1521,6 +1640,8 @@ class TurtleHead
     }
     sync_now.chassis_mode = chassis_mode_out;
     sync_now.big_yaw_mode = static_cast<uint8_t>(big_yaw_mode_cmd);
+    // 仅当上板使能、伸头到位且摩擦轮就绪时才允许向下板宣告非 RELAX 供弹模式
+    // Gate feeder_mode on upper enable, neck extension, and friction-wheel readiness
     sync_now.feeder_mode = (allow_enable && neck_ext_now && state.fric_ready)
                                ? feeder_mode_req
                                : static_cast<uint8_t>(TurtleSentry::FeederMode::RELAX);
@@ -1533,6 +1654,9 @@ class TurtleHead
     sync_now.hold_seq = state.hold_seq;
     sync_now.big_yaw_target = big_yaw_direct_target_;
 
+    // 离散状态边沿立即发送，稳态按 10 ms 周期保活发布（state_seq 跳过 0 递增）
+    // Publish immediately on discrete state edges or every 10 ms as heartbeat (non-zero
+    // state_seq)
     const bool discrete_edge =
         (sync_now.auth_ack != state.last_published_sync.auth_ack) ||
         (sync_now.chassis_mode != state.last_published_sync.chassis_mode) ||
@@ -1611,10 +1735,16 @@ class TurtleHead
       const float big_yaw_gyro_z =
           param_.big_yaw_imu_reverse ? -big_gyro_.z() : big_gyro_.z();
 
+      // 发布相对大 Yaw 的小 Yaw 编码器角与 Pitch 相对零点角，供下板 FOLLOW 随动与上层观测
+      // Publish small-yaw and pitch relative angles for lower-board FOLLOW and telemetry
       float small_yaw_rel = WrapPi(fb_yaw.abs_angle - param_.small_yaw_zero);
       float pit_rel = WrapPi(fb_pit.position - param_.pit_zero);
       topic_yaw_angle_.Publish(small_yaw_rel, now_us);
       topic_pit_angle_.Publish(pit_rel, now_us);
+
+      // 校验头部 IMU、大 Yaw IMU、下板状态、裁判数据及三轴电机反馈的保鲜与有限性
+      // Supervise freshness and finiteness of head IMU, big-yaw IMU, base status,
+      // referee, and motors
 
       const bool ins_valid =
           state.has_euler && state.has_gyro &&
@@ -1665,6 +1795,9 @@ class TurtleHead
         state.big_gyro_z_ddot_filt = 0.0f;
       }
 
+      // 仅当非 RELAX、三轴电机在线且头部 IMU 保鲜时允许头部闭环使能
+      // Allow closed-loop head actuation only when not in RELAX, all 3 motors are valid,
+      // and head IMU is fresh
       const bool allow_enable = (mode_now != Mode::RELAX) && motors_valid && ins_valid;
       bool neck_ext_now = false;
       auto big_yaw_mode_cmd = TurtleSentry::BigYawMode::RELAX;
@@ -1678,6 +1811,9 @@ class TurtleHead
       {
         if (!state.was_enabled)
         {
+          // 失能->使能上升沿：对齐当前姿态目标并复位 PID/MBC 与联锁状态
+          // Disabled-to-enabled edge: latch current attitude and reset PIDs, MBC, and
+          // interlocks
           target_yaw_ = ins_yaw;
           target_pit_ = ins_pit;
           neck_ramp_val_ = fb_neck.position;
@@ -1696,6 +1832,9 @@ class TurtleHead
 
         if (mode_edge)
         {
+          // 姿态模式切换沿：重置联锁计时与缩头状态；进入 SHRINK 时递增 hold_seq
+          // 请求下板握手 Mode-switch edge: reset interlock timers; increment hold_seq on
+          // entering SHRINK
           interlock_start_ms_ = LibXR::Timebase::GetMilliseconds();
           state.shrink_dwell_acc_ms = 0U;
           state.neck_retract_commanded = false;
@@ -1709,6 +1848,9 @@ class TurtleHead
           }
         }
 
+        // 伸头就绪窗口：颈部编码器在展开区间、Pitch 在允许区、未堵转且非 SHRINK 模式
+        // Neck extended gate: encoder in window, pitch within limits, not stalled, and
+        // not in SHRINK
         const bool neck_in_window =
             (fb_neck.position > param_.neck_angle_lower) &&
             (fb_neck.position < param_.neck_angle_upper) &&
@@ -1743,6 +1885,10 @@ class TurtleHead
                       fb_neck, state);
       }
 
+      // 5 拍分频执行 200 Hz (5 ms) 发射慢环：G4 摩擦轮控制 + M2006
+      // 拨弹（launcher_cmd_.isfire 已由 CMD 依 FireMode 仲裁） 200 Hz (5 ms) launcher
+      // slow loop: G4 friction wheels + M2006 feeder (isfire pre-arbitrated by
+      // CMD::FireMode)
       if ((state.slow_div % 5U) == 0U)
       {
         const bool fric_allowed =
