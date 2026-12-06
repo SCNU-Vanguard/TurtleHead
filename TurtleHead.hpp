@@ -91,6 +91,26 @@ struct TurtleHeadParam
       0.08f;  ///< 缩头到位位置容差 (rad) / Shrink complete position tol
   float neck_pit_tolerance =
       0.04f;  ///< 联锁 Pitch 误差容差 (rad) / Interlock pitch tolerance
+  float neck_pit_yield_pos =
+      0.4f;  ///< Pitch 让位颈部位置门限 (rad) / Pitch yield neck threshold
+  float neck_deadpoint_pos =
+      0.55f;  ///< 伸头死点退出位置门限 (rad) / Stretch deadpoint exit pos
+  float neck_stretch_assist_torque =
+      0.0f;  ///< 死点颈部伸出前馈 (N·m) / Neck deadpoint stretch FF
+  float pit_stretch_assist_torque =
+      0.0f;  ///< 死点 Pitch 前拉助力 (N·m) / Pitch deadpoint assist
+  float neck_stretch_assist_err =
+      0.10f;  ///< 伸头助力最小目标超前量 (rad) / Stretch assist min lead
+  bool neck_idle_relax =
+      true;  ///< 颈部到位后自动失能保位 / Relax neck motor once settled
+  float neck_idle_pos_tol =
+      0.08f;  ///< 颈部到位失能位置容差 (rad) / Neck idle-relax pos tol
+  uint32_t neck_idle_dwell_ms =
+      150U;  ///< 颈部到位失能确认时间 (ms) / Neck idle-relax dwell ms
+  float pit_shrink_target_pos =
+      1.33f;  ///< 缩头 Pitch 折叠到位角度 (rad) / Pitch tucked pos threshold
+  float pit_shrink_assist_torque =
+      0.0f;  ///< 缩头 Pitch 轻推折叠力矩 (N·m) / Pitch shrink tuck torque
 
   float yaw_center_rate =
       3.0f;  ///< 伸缩前小 Yaw 归中斜坡速率 (rad/s) / Centering slew rate
@@ -480,6 +500,12 @@ class TurtleHead
         false;  ///< 颈部电机堵转保护锁存标志 Neck motor stall protection latch
     uint32_t neck_stall_acc_ms =
         0U;  ///< 颈部堵转连续确认计时 (ms) Accumulated neck stall duration (ms)
+    bool neck_idle_relaxed =
+        false;  ///< 颈部到位后是否已自动失能 / Whether neck motor relaxed after settling
+    uint32_t neck_idle_dwell_acc_ms =
+        0U;  ///< 颈部到位失能确认累计计时 (ms) / Accumulated neck settle dwell (ms)
+    bool pit_shrink_tucked =
+        false;  ///< 缩头时 Pitch 是否已折叠到位 / Whether pitch reached tucked angle
     uint8_t hold_seq = 0U;  ///< 缩头 HOLD/LOCK 握手序号递增计数 Monotonic handshake
                             ///< sequence for HOLD/LOCK
     float last_big_gyro_z = 0.0f;  ///< 上一拍大 Yaw 惯性角速度 Z (rad/s) Previous big-yaw
@@ -1093,6 +1119,9 @@ class TurtleHead
     state.was_shrink_locked = false;
     state.neck_stall_latch = false;
     state.neck_stall_acc_ms = 0U;
+    state.neck_idle_relaxed = false;
+    state.neck_idle_dwell_acc_ms = 0U;
+    state.pit_shrink_tucked = false;
     state.was_enabled = false;
     state.was_ai = false;
   }
@@ -1457,25 +1486,102 @@ class TurtleHead
       state.neck_stall_acc_ms = 0U;
     }
 
-    // 2) Pitch DM4310 回退串级 PID + 重力偏置前馈（FLU 系：-pit_lc * sin(ins_pit +
-    // pit_theta)） 2) Pitch DM4310 cascade PID fallback + gravity bias feedforward
-    const float grav_pit = -param_.pit_lc * std::sin(ins_pit + param_.pit_theta);
-    const float pit_omega_sp =
-        std::clamp(pid_pit_angle_.Calculate(target_pit_, ins_pit, dt) + target_pit_dot_,
-                   -param_.pid_pit_angle.out_limit, param_.pid_pit_angle.out_limit);
-    float pit_torque = pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt) +
-                       mbc_.GetParam().j_pit * target_pit_ddot_ + grav_pit;
-    const float pit_lim = pid_pit_omega_.OutLimit();
-    if (pit_lim > 0.0f)
+    // 颈部运动使能策略：到位稳定后失能，依托气弹簧双稳态保位并降低发热
+    // Motion-only neck enable: relax once settled at bistable target to reduce heating
+    const float neck_err_to_target = std::fabs(neck_ramp_target_ - fb_neck.position);
+    if (!param_.neck_idle_relax)
     {
-      pit_torque = std::clamp(pit_torque, -pit_lim, pit_lim);
+      state.neck_idle_relaxed = false;
+      state.neck_idle_dwell_acc_ms = 0U;
+    }
+    else if (state.neck_idle_relaxed)
+    {
+      if (neck_err_to_target > (param_.neck_idle_pos_tol + 0.12f))
+      {
+        state.neck_idle_relaxed = false;
+        state.neck_idle_dwell_acc_ms = 0U;
+        neck_ramp_val_ = fb_neck.position;
+      }
+    }
+    else if (!state.neck_stall_latch)
+    {
+      if (neck_err_to_target <= param_.neck_idle_pos_tol)
+      {
+        if (state.neck_idle_dwell_acc_ms < param_.neck_idle_dwell_ms)
+        {
+          state.neck_idle_dwell_acc_ms += 1U;
+        }
+        if (state.neck_idle_dwell_acc_ms >= param_.neck_idle_dwell_ms)
+        {
+          state.neck_idle_relaxed = true;
+          neck_ramp_val_ = fb_neck.position;
+        }
+      }
+      else
+      {
+        state.neck_idle_dwell_acc_ms = 0U;
+      }
+    }
+
+    // 2) Pitch DM4310 回退串级 PID + 重力偏置前馈（FLU 系：-pit_lc * sin(ins_pit +
+    // pit_theta)）；颈部尚未越过 neck_pit_yield_pos 时让位并清空 PID/MBC，
+    // 防止 Pitch ESO 饱和将头压死在限位上对抗气弹簧；死点区间内按配置叠加协同前馈助力。
+    // 2) Pitch DM4310 cascade PID fallback + gravity bias feedforward; yield and reset
+    // PID/MBC while neck has not cleared neck_pit_yield_pos so Pitch ESO saturation
+    // cannot bind against the gas spring, and optionally apply configured deadpoint
+    // assist torque.
+    const bool stretch_neg = (param_.neck_stretch_pos < param_.neck_shrink_pos);
+    const bool pit_yield = stretch_neg ? (fb_neck.position > param_.neck_pit_yield_pos)
+                                       : (fb_neck.position < param_.neck_pit_yield_pos);
+    const bool neck_stretching =
+        !state.neck_stall_latch &&
+        (stretch_neg
+             ? (neck_ramp_target_ < fb_neck.position - param_.neck_stretch_assist_err)
+             : (neck_ramp_target_ > fb_neck.position + param_.neck_stretch_assist_err));
+    const bool neck_in_deadpoint =
+        neck_stretching && (stretch_neg ? (fb_neck.position > param_.neck_deadpoint_pos)
+                                        : (fb_neck.position < param_.neck_deadpoint_pos));
+    const bool pit_assist_active =
+        neck_in_deadpoint && (param_.pit_stretch_assist_torque != 0.0f);
+    if (!pit_yield || (mode_now != Mode::SHRINK))
+    {
+      state.pit_shrink_tucked = false;
+    }
+    else if (fb_pit.position >= param_.pit_shrink_target_pos)
+    {
+      state.pit_shrink_tucked = true;
+    }
+    const bool pit_shrink_tuck = (mode_now == Mode::SHRINK) && pit_yield &&
+                                 !state.pit_shrink_tucked &&
+                                 (param_.pit_shrink_assist_torque != 0.0f);
+    const float grav_pit = -param_.pit_lc * std::sin(ins_pit + param_.pit_theta);
+    float pit_torque = 0.0f;
+    if (pit_yield)
+    {
+      pid_pit_angle_.Reset();
+      pid_pit_omega_.Reset();
+    }
+    else
+    {
+      const float pit_omega_sp =
+          std::clamp(pid_pit_angle_.Calculate(target_pit_, ins_pit, dt) + target_pit_dot_,
+                     -param_.pid_pit_angle.out_limit, param_.pid_pit_angle.out_limit);
+      pit_torque = pid_pit_omega_.Calculate(pit_omega_sp, ins_pit_gyro, dt) +
+                   mbc_.GetParam().j_pit * target_pit_ddot_ + grav_pit;
+      const float pit_lim = pid_pit_omega_.OutLimit();
+      if (pit_lim > 0.0f)
+      {
+        pit_torque = std::clamp(pit_torque, -pit_lim, pit_lim);
+      }
     }
 
     // 3) 小 Yaw GM6020：区分常规世界系稳像路径与 SHRINK 到位后的机械安全泊车路径
     // (shrink_lock) 3) Small-yaw GM6020: world-frame stabilization vs SHRINK-complete
     // relative parking (shrink_lock)
     float yaw_torque = 0.0f;
-    const bool shrink_lock = (mode_now == Mode::SHRINK) && state.shrink_complete;
+    const bool shrink_lock =
+        pit_yield || ((mode_now == Mode::SHRINK) &&
+                      (state.neck_retract_commanded || state.shrink_complete));
     if (shrink_lock != state.was_shrink_locked)
     {
       pid_yaw_angle_.Reset();
@@ -1498,7 +1604,8 @@ class TurtleHead
         yaw_torque = std::clamp(yaw_torque, -yaw_lim, yaw_lim);
       }
 
-      if (mbc_pit_ || mbc_yaw_)
+      const bool run_mbc_pit = mbc_pit_ && !pit_yield;
+      if (run_mbc_pit || mbc_yaw_)
       {
         // GimbalMbc 刚体动力学 + ESO 扰动观测器补偿，并回传实际限幅力矩防观测量饱和
         // GimbalMbc rigid-body + ESO disturbance compensation; report applied torques
@@ -1512,15 +1619,25 @@ class TurtleHead
         mbc_.Step(dt, target_pit_ - ins_pit, WrapPi(target_yaw_ - ins_yaw), ins_pit,
                   ins_pit_gyro, ins_yaw_gyro, fb_pit.abs_angle, fb_yaw.omega, ref,
                   grav_pit, mbc_pit_out, mbc_yaw_out);
-        if (mbc_pit_)
+        if (run_mbc_pit)
         {
           pit_torque = mbc_pit_out;
+        }
+        else if (pit_yield)
+        {
+          pit_torque = pit_assist_active
+                           ? param_.pit_stretch_assist_torque
+                           : (pit_shrink_tuck ? param_.pit_shrink_assist_torque : 0.0f);
         }
         if (mbc_yaw_)
         {
           yaw_torque = mbc_yaw_out;
         }
         mbc_.Applied(pit_torque, yaw_torque);
+      }
+      else if (pit_yield)
+      {
+        mbc_.Reset(ins_pit, ins_pit_gyro, ins_yaw_gyro);
       }
 
       // 可选非同轴前偏甩鞭前馈（结合大 Yaw 惯性角速度/角加速度与相对速度阻尼）
@@ -1551,6 +1668,23 @@ class TurtleHead
     // 4) 下发 Pitch DM4310 力矩指令与颈部 J4310 指令（堵转释放 / MIT / 串级力矩三选一）
     // 4) Dispatch Pitch DM4310 torque command and Neck J4310 (stall relax / MIT / cascade
     // PID)
+    if (pit_yield)
+    {
+      if (pit_assist_active || pit_shrink_tuck)
+      {
+        Motor::MotorCmd pit_cmd{};
+        pit_cmd.mode = Motor::ControlMode::MODE_TORQUE;
+        pit_cmd.torque = pit_assist_active ? param_.pit_stretch_assist_torque
+                                           : param_.pit_shrink_assist_torque;
+        TurtleSentry::DriveDMMotorCmd(motor_pit_, fb_pit, pit_cmd, pid_pit_angle_,
+                                      pid_pit_omega_);
+      }
+      else
+      {
+        motor_pit_.Relax();
+      }
+    }
+    else
     {
       Motor::MotorCmd pit_cmd{};
       pit_cmd.mode = Motor::ControlMode::MODE_TORQUE;
@@ -1559,7 +1693,7 @@ class TurtleHead
                                     pid_pit_omega_);
     }
 
-    if (state.neck_stall_latch)
+    if (state.neck_stall_latch || state.neck_idle_relaxed)
     {
       pid_neck_angle_.Reset();
       pid_neck_omega_.Reset();
@@ -1573,6 +1707,7 @@ class TurtleHead
       neck_cmd.velocity = neck_vel_cmd;
       neck_cmd.kp = param_.neck_mit_kp;
       neck_cmd.kd = param_.neck_mit_kd;
+      neck_cmd.torque = neck_in_deadpoint ? param_.neck_stretch_assist_torque : 0.0f;
       TurtleSentry::DriveDMMotorCmd(motor_neck_, fb_neck, neck_cmd, pid_neck_angle_,
                                     pid_neck_omega_);
     }
@@ -1824,6 +1959,9 @@ class TurtleHead
           state.neck_retract_commanded = false;
           state.neck_stall_latch = false;
           state.neck_stall_acc_ms = 0U;
+          state.neck_idle_relaxed = false;
+          state.neck_idle_dwell_acc_ms = 0U;
+          state.pit_shrink_tucked = false;
           interlock_start_ms_ = LibXR::Timebase::GetMilliseconds();
           ResetAllPids();
           mbc_.Reset(ins_pit, ins_pit_gyro, ins_yaw_gyro);
@@ -1840,6 +1978,9 @@ class TurtleHead
           state.neck_retract_commanded = false;
           state.neck_stall_latch = false;
           state.neck_stall_acc_ms = 0U;
+          state.neck_idle_relaxed = false;
+          state.neck_idle_dwell_acc_ms = 0U;
+          state.pit_shrink_tucked = false;
           state.shrink_complete = false;
           if (mode_now == Mode::SHRINK)
           {
